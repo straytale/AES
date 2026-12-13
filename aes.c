@@ -1,10 +1,21 @@
+/*
+ * aes.c - AES block cipher (128/192/256-bit keys) with ECB, CBC and
+ * CTR modes, plus PKCS#7 wrappers for ECB/CBC.
+ *
+ * The block-cipher core (sbox/rsbox tables and the round functions)
+ * follows the structure of the public-domain tiny-AES-c implementation
+ * by kokke (https://github.com/kokke/tiny-AES-c). This file is
+ * distributed under the MIT License; see LICENSE.
+ *
+ * Educational implementation: ECB mode leaks plaintext patterns and
+ * the table lookups are not constant-time (constant-time behaviour
+ * has not been analysed or verified). Do not use for real data.
+ */
 #include "aes.h"
 #include <string.h>
 #include <stdlib.h>
 
 #define Nb 4
-#define Nk 4
-#define Nr 10
 
 static const U8 sbox[256] = {
     0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
@@ -63,9 +74,12 @@ static const U8 Rcon[11] = {
     0x08, 0x10, 0x20, 0x40,
     0x80, 0x1B, 0x36};
 
-static void KeyExpansion(U8 *RoundKey, const U8 *Key)
+/* FIPS-197 key expansion for Nk = 4, 6 or 8 words (128/192/256-bit
+   keys); the round count is Nr = Nk + 6 (10, 12 or 14). */
+static void KeyExpansion(U8 *RoundKey, const U8 *Key, unsigned Nk)
 {
     unsigned i, j;
+    unsigned Nr = Nk + 6;
     U8 temp[4];
 
     for (i = 0; i < Nk; ++i)
@@ -90,6 +104,12 @@ static void KeyExpansion(U8 *RoundKey, const U8 *Key)
             temp[2] = sbox[temp[3]];
             temp[3] = sbox[t];
             temp[0] ^= Rcon[i / Nk];
+        }
+        else if (Nk == 8 && i % Nk == 4)
+        {
+            /* AES-256 only: extra SubWord halfway through each key. */
+            for (j = 0; j < 4; ++j)
+                temp[j] = sbox[temp[j]];
         }
         for (j = 0; j < 4; ++j)
         {
@@ -223,7 +243,7 @@ static void InvMixColumns(U8 *state)
     }
 }
 
-static void Cipher(U8 *state, const U8 *RoundKey)
+static void Cipher(U8 *state, const U8 *RoundKey, U8 Nr)
 {
     AddRoundKey(0, state, RoundKey);
     for (U8 round = 1; round < Nr; ++round)
@@ -238,10 +258,10 @@ static void Cipher(U8 *state, const U8 *RoundKey)
     AddRoundKey(Nr, state, RoundKey);
 }
 
-static void InvCipher(U8 *state, const U8 *RoundKey)
+static void InvCipher(U8 *state, const U8 *RoundKey, U8 Nr)
 {
     AddRoundKey(Nr, state, RoundKey);
-    for (U8 round = Nr - 1; round > 0; --round)
+    for (U8 round = (U8)(Nr - 1); round > 0; --round)
     {
         InvShiftRows(state);
         InvSubBytes(state);
@@ -253,67 +273,269 @@ static void InvCipher(U8 *state, const U8 *RoundKey)
     AddRoundKey(0, state, RoundKey);
 }
 
+int AES_init_ctx_ex(AES_ctx *ctx, const U8 *key, U8 key_len)
+{
+    if (!ctx || !key)
+        return -1;
+    if (key_len != AES_KEYLEN_128 && key_len != AES_KEYLEN_192 && key_len != AES_KEYLEN_256)
+        return -1;
+    ctx->Nr = (U8)(key_len / 4 + 6);
+    KeyExpansion(ctx->RoundKey, key, key_len / 4);
+    return 0;
+}
+
 void AES_init_ctx(AES_ctx *ctx, const U8 *key)
 {
-    KeyExpansion(ctx->RoundKey, key);
+    (void)AES_init_ctx_ex(ctx, key, AES_KEYLEN_128);
 }
 
 void AES_ECB_encrypt(const AES_ctx *ctx, U8 *buf)
 {
-    Cipher(buf, ctx->RoundKey);
+    if (!ctx || !buf)
+        return;
+    Cipher(buf, ctx->RoundKey, ctx->Nr);
 }
 
 void AES_ECB_decrypt(const AES_ctx *ctx, U8 *buf)
 {
-    InvCipher(buf, ctx->RoundKey);
+    if (!ctx || !buf)
+        return;
+    InvCipher(buf, ctx->RoundKey, ctx->Nr);
 }
 
-// AES wrapper with ECB + PKCS7 (simulate your aes128 function)
-U8 *aes128(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation)
+void AES_CBC_encrypt_buffer(const AES_ctx *ctx, U8 *buf, U32 length, const U8 *iv)
 {
-    if (!data || !key || key_len != BASE128)
+    if (!ctx || !buf || !iv || (length % AES_BLOCKLEN) != 0)
+        return;
+    U8 prev[AES_BLOCKLEN];
+    memcpy(prev, iv, AES_BLOCKLEN);
+    for (U32 i = 0; i < length; i += AES_BLOCKLEN)
+    {
+        for (U8 j = 0; j < AES_BLOCKLEN; ++j)
+            buf[i + j] ^= prev[j];
+        Cipher(buf + i, ctx->RoundKey, ctx->Nr);
+        memcpy(prev, buf + i, AES_BLOCKLEN);
+    }
+}
+
+void AES_CBC_decrypt_buffer(const AES_ctx *ctx, U8 *buf, U32 length, const U8 *iv)
+{
+    if (!ctx || !buf || !iv || (length % AES_BLOCKLEN) != 0)
+        return;
+    U8 prev[AES_BLOCKLEN];
+    U8 saved[AES_BLOCKLEN];
+    memcpy(prev, iv, AES_BLOCKLEN);
+    for (U32 i = 0; i < length; i += AES_BLOCKLEN)
+    {
+        memcpy(saved, buf + i, AES_BLOCKLEN);
+        InvCipher(buf + i, ctx->RoundKey, ctx->Nr);
+        for (U8 j = 0; j < AES_BLOCKLEN; ++j)
+            buf[i + j] ^= prev[j];
+        memcpy(prev, saved, AES_BLOCKLEN);
+    }
+}
+
+/* SP 800-38A standard increment function with m = 128: the whole
+   128-bit counter block is incremented as a big-endian integer. */
+static void ctr_increment(U8 counter[AES_BLOCKLEN])
+{
+    for (int i = AES_BLOCKLEN - 1; i >= 0; --i)
+    {
+        if (++counter[i] != 0)
+            break;
+    }
+}
+
+void AES_CTR_xcrypt_buffer(const AES_ctx *ctx, U8 *buf, U32 length, const U8 *iv)
+{
+    if (!ctx || !buf || !iv)
+        return;
+    U8 counter[AES_BLOCKLEN];
+    U8 keystream[AES_BLOCKLEN];
+    memcpy(counter, iv, AES_BLOCKLEN);
+    U32 offset = 0;
+    while (offset < length)
+    {
+        memcpy(keystream, counter, AES_BLOCKLEN);
+        Cipher(keystream, ctx->RoundKey, ctx->Nr);
+        U32 chunk = length - offset;
+        if (chunk > AES_BLOCKLEN)
+            chunk = AES_BLOCKLEN;
+        for (U32 j = 0; j < chunk; ++j)
+            buf[offset + j] ^= keystream[j];
+        ctr_increment(counter);
+        offset += chunk;
+    }
+}
+
+/* Best-effort wipe that the compiler may not optimize away. */
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile U8 *p = (volatile U8 *)ptr;
+    while (len-- > 0)
+        *p++ = 0;
+}
+
+/* Shared ECB/CBC wrapper with PKCS#7. iv == NULL selects ECB.
+   See aes.h for the full contract. */
+static U8 *aes_padded_ex(const U8 *data, U32 data_len, const U8 *key, U8 key_len,
+                         const U8 *iv, U8 operation, U32 *out_len)
+{
+    if (!data || !key)
+        return NULL;
+    if (key_len != AES_KEYLEN_128 && key_len != AES_KEYLEN_192 && key_len != AES_KEYLEN_256)
         return NULL;
 
-    // Calculate padded length (multiple of 16)
-    U32 padded_len = ((data_len / BASE128) + 1) * BASE128;
+    /* An unknown operation must never fall through and return the
+       input (plaintext) unchanged. */
+    if (operation != ENCRYPT && operation != DECRYPT)
+        return NULL;
+
+    U32 padded_len;
+    if (operation == ENCRYPT)
+    {
+        /* Guard the padding arithmetic against U32 wraparound. */
+        if (data_len > UINT32_MAX - AES_BLOCKLEN)
+            return NULL;
+        padded_len = ((data_len / AES_BLOCKLEN) + 1) * AES_BLOCKLEN;
+    }
+    else
+    {
+        /* Ciphertext is a whole number of blocks and is never empty:
+           even an empty plaintext encrypts to one padding block. */
+        if (data_len == 0 || (data_len % AES_BLOCKLEN) != 0)
+            return NULL;
+        padded_len = data_len;
+    }
 
     U8 *buffer = malloc(padded_len);
     if (!buffer)
         return NULL;
 
-    memset(buffer, 0, padded_len);
     memcpy(buffer, data, data_len);
 
     AES_ctx ctx;
-    AES_init_ctx(&ctx, key);
+    if (AES_init_ctx_ex(&ctx, key, key_len) != 0)
+    {
+        secure_zero(buffer, padded_len);
+        free(buffer);
+        return NULL;
+    }
 
     if (operation == ENCRYPT)
     {
-        // PKCS#7 padding
-        U8 pad = padded_len - data_len;
+        /* PKCS#7 padding: pad is always in [1, 16]. */
+        U8 pad = (U8)(padded_len - data_len);
         for (U32 i = data_len; i < padded_len; i++)
             buffer[i] = pad;
 
-        for (U32 i = 0; i < padded_len; i += BASE128)
-            AES_ECB_encrypt(&ctx, buffer + i);
-    }
-    else if (operation == DECRYPT)
-    {
-        for (U32 i = 0; i < padded_len; i += BASE128)
-            AES_ECB_decrypt(&ctx, buffer + i);
+        if (iv)
+        {
+            AES_CBC_encrypt_buffer(&ctx, buffer, padded_len, iv);
+        }
+        else
+        {
+            for (U32 i = 0; i < padded_len; i += AES_BLOCKLEN)
+                AES_ECB_encrypt(&ctx, buffer + i);
+        }
 
-        // Remove PKCS#7 padding
+        if (out_len)
+            *out_len = padded_len;
+    }
+    else
+    {
+        if (iv)
+        {
+            AES_CBC_decrypt_buffer(&ctx, buffer, padded_len, iv);
+        }
+        else
+        {
+            for (U32 i = 0; i < padded_len; i += AES_BLOCKLEN)
+                AES_ECB_decrypt(&ctx, buffer + i);
+        }
+
+        /* Strictly validate PKCS#7 padding before touching the
+           buffer: pad must be in [1, 16] and every pad byte must
+           equal pad. Any mismatch is an error, never raw output. */
         U8 pad = buffer[padded_len - 1];
-        if (pad <= BASE128)
+        U8 bad = (pad < 1 || pad > AES_BLOCKLEN) ? 1 : 0;
+        if (!bad)
         {
             for (U32 i = 0; i < pad; i++)
-            {
-                if (buffer[padded_len - 1 - i] != pad)
-                    return buffer; // Invalid padding; return raw data
-                buffer[padded_len - 1 - i] = 0;
-            }
+                bad |= (buffer[padded_len - 1 - i] != pad) ? 1 : 0;
         }
+        if (bad)
+        {
+            secure_zero(&ctx, sizeof(ctx));
+            secure_zero(buffer, padded_len);
+            free(buffer);
+            return NULL;
+        }
+
+        U32 plain_len = padded_len - pad;
+        /* Zero the pad area so legacy aes128() callers that scan for
+           a terminator still behave; aes128_ex() callers should use
+           out_len, which is exact even for binary plaintext. */
+        secure_zero(buffer + plain_len, pad);
+        if (out_len)
+            *out_len = plain_len;
     }
 
+    secure_zero(&ctx, sizeof(ctx));
     return buffer;
+}
+
+U8 *aes_ecb_ex(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation, U32 *out_len)
+{
+    return aes_padded_ex(data, data_len, key, key_len, NULL, operation, out_len);
+}
+
+U8 *aes_cbc_ex(const U8 *data, U32 data_len, const U8 *key, U8 key_len, const U8 *iv, U8 operation, U32 *out_len)
+{
+    if (!iv)
+        return NULL;
+    return aes_padded_ex(data, data_len, key, key_len, iv, operation, out_len);
+}
+
+U8 *aes_ctr_ex(const U8 *data, U32 data_len, const U8 *key, U8 key_len, const U8 *iv, U8 operation, U32 *out_len)
+{
+    if (!data || !key || !iv)
+        return NULL;
+    if (key_len != AES_KEYLEN_128 && key_len != AES_KEYLEN_192 && key_len != AES_KEYLEN_256)
+        return NULL;
+    if (operation != ENCRYPT && operation != DECRYPT)
+        return NULL;
+
+    U8 *buffer = malloc(data_len > 0 ? data_len : 1);
+    if (!buffer)
+        return NULL;
+    memcpy(buffer, data, data_len);
+
+    AES_ctx ctx;
+    if (AES_init_ctx_ex(&ctx, key, key_len) != 0)
+    {
+        secure_zero(buffer, data_len);
+        free(buffer);
+        return NULL;
+    }
+    AES_CTR_xcrypt_buffer(&ctx, buffer, data_len, iv);
+    secure_zero(&ctx, sizeof(ctx));
+
+    if (out_len)
+        *out_len = data_len;
+    return buffer;
+}
+
+U8 *aes128_ex(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation, U32 *out_len)
+{
+    /* Kept AES-128-only for compatibility: 24/32-byte keys are
+       rejected here; use aes_ecb_ex() for AES-192/256. */
+    if (key_len != AES_KEYLEN_128)
+        return NULL;
+    return aes_padded_ex(data, data_len, key, key_len, NULL, operation, out_len);
+}
+
+U8 *aes128(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation)
+{
+    return aes128_ex(data, data_len, key, key_len, operation, NULL);
 }
