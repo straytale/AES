@@ -1,0 +1,14 @@
+# Build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+aes_test
+test_aes
+build/
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store

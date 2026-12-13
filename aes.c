@@ -1,3 +1,14 @@
+/*
+ * aes.c - AES-128 block cipher (ECB) with a PKCS#7 wrapper.
+ *
+ * The block-cipher core (sbox/rsbox tables and the round functions)
+ * follows the structure of the public-domain tiny-AES-c implementation
+ * by kokke (https://github.com/kokke/tiny-AES-c). This file is
+ * distributed under the MIT License; see LICENSE.
+ *
+ * Educational implementation: ECB mode leaks plaintext patterns and
+ * the table lookups are not constant-time. Do not use for real data.
+ */
 #include "aes.h"
 #include <string.h>
 #include <stdlib.h>
@@ -255,33 +266,65 @@ static void InvCipher(U8 *state, const U8 *RoundKey)
 
 void AES_init_ctx(AES_ctx *ctx, const U8 *key)
 {
+    if (!ctx || !key)
+        return;
     KeyExpansion(ctx->RoundKey, key);
 }
 
 void AES_ECB_encrypt(const AES_ctx *ctx, U8 *buf)
 {
+    if (!ctx || !buf)
+        return;
     Cipher(buf, ctx->RoundKey);
 }
 
 void AES_ECB_decrypt(const AES_ctx *ctx, U8 *buf)
 {
+    if (!ctx || !buf)
+        return;
     InvCipher(buf, ctx->RoundKey);
 }
 
-// AES wrapper with ECB + PKCS7 (simulate your aes128 function)
-U8 *aes128(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation)
+/* Best-effort wipe that the compiler may not optimize away. */
+static void secure_zero(void *ptr, size_t len)
 {
-    if (!data || !key || key_len != BASE128)
+    volatile U8 *p = (volatile U8 *)ptr;
+    while (len-- > 0)
+        *p++ = 0;
+}
+
+/* AES wrapper with ECB + PKCS#7. See aes.h for the full contract. */
+U8 *aes128_ex(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation, U32 *out_len)
+{
+    if (!data || !key || key_len != AES_BLOCKLEN)
         return NULL;
 
-    // Calculate padded length (multiple of 16)
-    U32 padded_len = ((data_len / BASE128) + 1) * BASE128;
+    /* An unknown operation must never fall through and return the
+       input (plaintext) unchanged. */
+    if (operation != ENCRYPT && operation != DECRYPT)
+        return NULL;
+
+    U32 padded_len;
+    if (operation == ENCRYPT)
+    {
+        /* Guard the padding arithmetic against U32 wraparound. */
+        if (data_len > UINT32_MAX - AES_BLOCKLEN)
+            return NULL;
+        padded_len = ((data_len / AES_BLOCKLEN) + 1) * AES_BLOCKLEN;
+    }
+    else
+    {
+        /* Ciphertext is a whole number of blocks and is never empty:
+           even an empty plaintext encrypts to one padding block. */
+        if (data_len == 0 || (data_len % AES_BLOCKLEN) != 0)
+            return NULL;
+        padded_len = data_len;
+    }
 
     U8 *buffer = malloc(padded_len);
     if (!buffer)
         return NULL;
 
-    memset(buffer, 0, padded_len);
     memcpy(buffer, data, data_len);
 
     AES_ctx ctx;
@@ -289,31 +332,54 @@ U8 *aes128(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation
 
     if (operation == ENCRYPT)
     {
-        // PKCS#7 padding
-        U8 pad = padded_len - data_len;
+        /* PKCS#7 padding: pad is always in [1, 16]. */
+        U8 pad = (U8)(padded_len - data_len);
         for (U32 i = data_len; i < padded_len; i++)
             buffer[i] = pad;
 
-        for (U32 i = 0; i < padded_len; i += BASE128)
+        for (U32 i = 0; i < padded_len; i += AES_BLOCKLEN)
             AES_ECB_encrypt(&ctx, buffer + i);
+
+        if (out_len)
+            *out_len = padded_len;
     }
-    else if (operation == DECRYPT)
+    else
     {
-        for (U32 i = 0; i < padded_len; i += BASE128)
+        for (U32 i = 0; i < padded_len; i += AES_BLOCKLEN)
             AES_ECB_decrypt(&ctx, buffer + i);
 
-        // Remove PKCS#7 padding
+        /* Strictly validate PKCS#7 padding before touching the
+           buffer: pad must be in [1, 16] and every pad byte must
+           equal pad. Any mismatch is an error, never raw output. */
         U8 pad = buffer[padded_len - 1];
-        if (pad <= BASE128)
+        U8 bad = (pad < 1 || pad > AES_BLOCKLEN) ? 1 : 0;
+        if (!bad)
         {
             for (U32 i = 0; i < pad; i++)
-            {
-                if (buffer[padded_len - 1 - i] != pad)
-                    return buffer; // Invalid padding; return raw data
-                buffer[padded_len - 1 - i] = 0;
-            }
+                bad |= (buffer[padded_len - 1 - i] != pad) ? 1 : 0;
         }
+        if (bad)
+        {
+            secure_zero(&ctx, sizeof(ctx));
+            secure_zero(buffer, padded_len);
+            free(buffer);
+            return NULL;
+        }
+
+        U32 plain_len = padded_len - pad;
+        /* Zero the pad area so legacy aes128() callers that scan for
+           a terminator still behave; aes128_ex() callers should use
+           out_len, which is exact even for binary plaintext. */
+        secure_zero(buffer + plain_len, pad);
+        if (out_len)
+            *out_len = plain_len;
     }
 
+    secure_zero(&ctx, sizeof(ctx));
     return buffer;
+}
+
+U8 *aes128(const U8 *data, U32 data_len, const U8 *key, U8 key_len, U8 operation)
+{
+    return aes128_ex(data, data_len, key, key_len, operation, NULL);
 }
